@@ -1,5 +1,5 @@
 // QuantumWatch online: disabled by default; isolated from static website.
-const DAY=86400000, HOUR=3600000, LIMIT=100, PER_IP=3, CONCURRENT=3;
+const DAY=86400000, HOUR=3600000, LIMIT=100, PER_IP=3, CONCURRENT=3, INGRESS_LIMIT=500, INGRESS_PER_IP=10;
 const json=(data,status=200,extra={})=>new Response(JSON.stringify(data),{status,headers:{"Content-Type":"application/json","Cache-Control":"no-store","X-Content-Type-Options":"nosniff",...extra}});
 const unavailable=()=>json({status:"unavailable",message:"Live assessment is temporarily unavailable. Use QuantumWatch Desktop."},503,{"Retry-After":"60"});
 export function normalizeHost(raw){
@@ -44,11 +44,14 @@ export default {async fetch(req,env){
     // Initial controlled pilot: only explicitly authorized domains. Never resolve/fetch arbitrary user URLs.
     if(!env.ALLOWED_HOSTS.split(",").map(x=>x.trim()).includes(host))return reply({status:"pilot_only",message:"Online pilot is limited to approved domains. Use Desktop for your own domain."},403);
     const ip=req.headers.get("CF-Connecting-IP");if(!ip)return reply({status:"unavailable"},503);
+    const visitor=await hmac(env.IP_HASH_SECRET,Math.floor(Date.now()/HOUR)+":"+ip);
+    const gate=env.GATE.get(env.GATE.idFromName("global-v1"));
+    const admission=await gate.fetch("https://gate.internal/admit",{method:"POST",body:JSON.stringify({visitor})});
+    if(!admission.ok)return reply({status:admission.status===429?"admission_limit":"unavailable"},admission.status===429?429:503);
     const form=new URLSearchParams({secret:env.TURNSTILE_SECRET,response:input.token,remoteip:ip});
     const verify=await limitedJson(await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify",{method:"POST",body:form,signal:AbortSignal.timeout(4000),redirect:"error"}));
     if(verify.success!==true||verify.hostname!==new URL(env.ALLOWED_ORIGIN).hostname||verify.action!==env.TURNSTILE_ACTION)return reply({status:"challenge_failed"},403);
-    const visitor=await hmac(env.IP_HASH_SECRET,Math.floor(Date.now()/HOUR)+":"+ip);
-    const result=await env.GATE.get(env.GATE.idFromName("global-v1")).fetch("https://gate.internal/reserve",{method:"POST",body:JSON.stringify({host,visitor})});
+    const result=await gate.fetch("https://gate.internal/reserve",{method:"POST",body:JSON.stringify({host,visitor})});
     return new Response(result.body,{status:result.status,headers:{"Content-Type":"application/json","Cache-Control":"no-store","X-Content-Type-Options":"nosniff",...headers}});
   }catch{return unavailable();}
 }};
@@ -60,7 +63,22 @@ export class AssessmentGate{
     this.sql.exec("CREATE TABLE IF NOT EXISTS leases (id TEXT PRIMARY KEY, host TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL)");
   }
   async fetch(req){
+    if(req.method!=="POST")return json({status:"not_found"},404);
+    const path=new URL(req.url).pathname;
     const {host,visitor}=await req.json(),now=Date.now(),id=crypto.randomUUID();
+    if(typeof visitor!=="string"||!/^[a-f0-9]{64}$/.test(visitor))return json({status:"invalid_request"},400);
+    if(path==="/admit"){
+      const admitted=this.ctx.storage.transactionSync(()=>{
+        this.sql.exec("DELETE FROM limits WHERE expires<=?",now);
+        const day="ingress-day:"+Math.floor(now/DAY),ip="ingress-ip:"+visitor;
+        const count=k=>this.sql.exec("SELECT n FROM limits WHERE key=?",k).toArray()[0]?.n||0;
+        if(count(day)>=INGRESS_LIMIT||count(ip)>=INGRESS_PER_IP)return false;
+        const add=(k,expiry)=>this.sql.exec("INSERT INTO limits VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET n=n+1",k,expiry);
+        add(day,(Math.floor(now/DAY)+1)*DAY);add(ip,(Math.floor(now/HOUR)+1)*HOUR);return true;
+      });
+      return json({status:admitted?"admitted":"admission_limit"},admitted?200:429);
+    }
+    if(path!=="/reserve"||!normalizeHost(host)||!this.env.ALLOWED_HOSTS.split(",").map(x=>x.trim()).includes(host))return json({status:"invalid_request"},400);
     // One globally named Durable Object; synchronous SQLite transaction before any network await.
     const reservation=this.ctx.storage.transactionSync(()=>{
       this.sql.exec("DELETE FROM limits WHERE expires<=?",now);
