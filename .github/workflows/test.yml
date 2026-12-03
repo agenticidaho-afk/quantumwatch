@@ -1,0 +1,24 @@
+name: Tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    container: python:3.13-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - run: openssl version
+      - run: openssl list -tls1_3 -tls-groups | grep X25519MLKEM768
+      - run: python -m unittest discover -s tests -v
+      - name: Authorized endpoint smoke test
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python quantumwatch.py agenticidaho.com --authorized --output report.json || test -f report.json
+          cat report.json
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: agentic-idaho-readiness
+          path: report.json
+          if-no-files-found: error
