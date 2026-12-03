@@ -4,10 +4,13 @@ permissions:
   contents: read
 jobs:
   tests:
+    timeout-minutes: 5
     runs-on: ubuntu-24.04
     container: python:3.13-trixie
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: openssl version
       - run: openssl list -tls1_3 -tls-groups | grep X25519MLKEM768
       - run: python -m unittest discover -s tests -v
@@ -22,3 +25,24 @@ jobs:
           name: agentic-idaho-readiness
           path: report.json
           if-no-files-found: error
+
+  portability:
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Platform-independent regression suite
+        run: python -m unittest discover -s tests -p test_hardening.py -v
+      - run: python -m unittest discover -s tests -p test_quantumwatch.py -v
+      - run: python -m unittest discover -s tests -p test_resource_limits.py -v
+      - name: Report native OpenSSL capability
+        run: python -c "import shutil, subprocess; p=shutil.which('openssl'); print(p); print(subprocess.run([p,'version'],capture_output=True,text=True).stdout if p else 'OpenSSL not installed')"
