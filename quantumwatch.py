@@ -1,11 +1,13 @@
 """QuantumWatch: bounded, evidence-based TLS readiness checks."""
-import argparse, datetime, json, re, subprocess, sys, ipaddress
+import argparse, datetime, json, re, subprocess, sys, ipaddress, os
 from pathlib import Path
 
 HYBRID = 'X25519MLKEM768'
 
 def hostname(value):
-    value = value.rstrip('.').encode('idna').decode('ascii').lower()
+    value = value.encode('idna').decode('ascii').lower().removesuffix('.')
+    if all(re.fullmatch(r'(?:[0-9]+|0x[0-9a-f]+)', x) for x in value.split('.')):
+        raise ValueError('Numeric address forms are not supported.')
     if len(value)>253 or not all(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', x) for x in value.split('.')) or '.' not in value:
         raise ValueError('Provide a DNS hostname, not a URL, IP address or port.')
     try: ipaddress.ip_address(value)
@@ -14,19 +16,22 @@ def hostname(value):
 
 def run(args, timeout=12):
     try:
-        p=subprocess.run(['openssl', *args], input='', capture_output=True, text=True, timeout=timeout, errors='replace')
-        return p.returncode, p.stdout+'\n'+p.stderr
+        p=subprocess.run(['openssl', *args], input='', stdout=subprocess.DEVNULL if args[0]=='s_client' else subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, errors='replace', env={**os.environ, 'LC_ALL':'C'})
+        return p.returncode, p.stderr if args[0]=='s_client' else p.stdout+'\n'+p.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, str(e)
 
 def parse_probe(code, output, group):
-    protocol=re.search(r'(?im)^\s*(?:Protocol version:|Protocol\s*:)\s*(TLSv1\.3)\s*$',output)
-    negotiated=re.search(r'(?im)^\s*(?:Negotiated TLS1\.3 group|Peer Temp Key|Server Temp Key):\s*([^\r\n]+)',output)
-    actual=negotiated.group(1).strip() if negotiated else None
-    verified=bool(re.search(r'(?im)^\s*Verification:\s*OK\s*$',output))
-    success=code==0 and bool(protocol) and verified and actual is not None and actual.split(',')[0].strip().lower()==group.lower()
-    signature=re.search(r'(?im)^\s*Signature type:\s*([^\r\n]+)', output)
-    return {'handshake_signature_type':signature.group(1).strip() if signature else None,'offered_group':group,'negotiated_group':actual,'status':'demonstrated' if success else 'inconclusive','certificate_verified':verified if verified else None,'exit_code':code,'evidence':output.strip()[:6000]}
+    def fields(pattern):
+        return [x.strip() for x in re.findall(pattern, output, re.M|re.I)]
+    protocols=fields(r'^[ \t]*(?:Protocol version:|Protocol[ \t]*:)[ \t]*([^\r\n]+)')
+    groups=fields(r'^[ \t]*(?:Negotiated TLS1\.3 group|Peer Temp Key|Server Temp Key):[ \t]*([^\r\n]+)')
+    verification=fields(r'^[ \t]*Verification:[ \t]*([^\r\n]+)')
+    signatures=fields(r'^[ \t]*Signature type:[ \t]*([^\r\n]+)')
+    actual=groups[0] if len(groups)==1 else None
+    verified=verification==['OK'] and not re.search(r'(?im)verify error|verification error|certificate verify failed',output)
+    success=code==0 and protocols==['TLSv1.3'] and verified and actual is not None and actual.split(',')[0].strip().lower()==group.lower() and len(signatures)<=1
+    return {'handshake_signature_type':signatures[0] if success and signatures else None,'offered_group':group,'negotiated_group':actual if success else None,'status':'demonstrated' if success else 'inconclusive','certificate_verified':True if success else None,'exit_code':code,'evidence':output.strip()[:6000]}
 
 def assess(host):
     host=hostname(host)
@@ -48,7 +53,10 @@ def main():
     try: report=assess(a.host)
     except (ValueError,RuntimeError) as e:p.exit(2,str(e)+'\n')
     data=json.dumps(report,indent=2)+'\n'
-    if a.output:a.output.write_text(data,encoding='utf-8')
-    else:print(data,end='')
+    try:
+        if a.output:
+            with a.output.open('x',encoding='utf-8') as f: f.write(data)
+        else:print(data,end='')
+    except OSError as e:p.exit(2,'Cannot write report: '+str(e)+'\n')
     return 0 if report['finding']=='hybrid_key_establishment_demonstrated' else 1
 if __name__=='__main__':sys.exit(main())
