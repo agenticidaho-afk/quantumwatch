@@ -1,5 +1,5 @@
 """QuantumWatch: bounded, evidence-based TLS readiness checks."""
-import argparse, datetime, json, re, subprocess, sys, ipaddress, os
+import argparse, datetime, json, re, subprocess, sys, ipaddress, os, threading, time
 from pathlib import Path
 
 HYBRID = 'X25519MLKEM768'
@@ -14,12 +14,61 @@ def hostname(value):
     except ValueError: return value
     raise ValueError('IP addresses are not supported.')
 
-def run(args, timeout=12):
+MAX_OUTPUT = 65536
+
+def bounded_process(command, timeout=12, discard_stdout=False):
+    """Drain pipes concurrently with a combined byte cap and wall-clock deadline."""
     try:
-        p=subprocess.run(['openssl', *args], input='', stdout=subprocess.DEVNULL if args[0]=='s_client' else subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, errors='replace', env={**os.environ, 'LC_ALL':'C'})
-        return p.returncode, p.stderr if args[0]=='s_client' else p.stdout+'\n'+p.stderr
-    except (OSError, subprocess.TimeoutExpired) as e:
+        p = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL if discard_stdout else subprocess.PIPE,
+            stderr=subprocess.PIPE, env={**os.environ, 'LC_ALL':'C'})
+    except OSError as e:
         return None, str(e)
+    chunks = {'stdout': bytearray(), 'stderr': bytearray()}
+    lock = threading.Lock()
+    overflow = threading.Event()
+    read_error = threading.Event()
+    def drain(stream, name):
+        try:
+            while True:
+                block = stream.read1(4096)
+                if not block:
+                    break
+                with lock:
+                    remaining = MAX_OUTPUT - sum(map(len,chunks.values()))
+                    chunks[name].extend(block[:remaining])
+                    if len(block) > remaining:
+                        overflow.set()
+                        break
+        except (OSError, ValueError):
+            read_error.set()
+    readers = [threading.Thread(target=drain,args=(stream,name),daemon=True)
+               for name,stream in [('stdout',p.stdout),('stderr',p.stderr)] if stream is not None]
+    for reader in readers: reader.start()
+    deadline = time.monotonic() + timeout
+    reason = None
+    try:
+        while p.poll() is None or any(r.is_alive() for r in readers):
+            if overflow.is_set():
+                reason = 'OpenSSL diagnostic output limit exceeded'; break
+            if read_error.is_set():
+                reason = 'OpenSSL diagnostic read failed'; break
+            if time.monotonic() >= deadline:
+                reason = 'OpenSSL process timed out'; break
+            time.sleep(.01)
+        if overflow.is_set(): reason = 'OpenSSL diagnostic output limit exceeded'
+        if read_error.is_set(): reason = 'OpenSSL diagnostic read failed'
+    finally:
+        if p.poll() is None: p.kill()
+        p.wait(timeout=3)
+        for reader in readers: reader.join(timeout=.2)
+        for stream in (p.stdout,p.stderr):
+            if stream is not None and not any(r.is_alive() for r in readers): stream.close()
+    if reason: return None, reason
+    return p.returncode, (chunks['stdout'] + b'\n' + chunks['stderr']).decode('utf-8',errors='replace')
+
+def run(args, timeout=12):
+    return bounded_process(['openssl', *args], timeout, discard_stdout=args[0]=='s_client')
 
 def parse_probe(code, output, group):
     def fields(pattern):
