@@ -12,11 +12,12 @@ class Hardening(unittest.TestCase):
         for extra in ['Verification: FAILED','Verification: OK','Protocol version: TLSv1.2','Negotiated TLS1.3 group: X25519','verify error:num=62:hostname mismatch']:
             with self.subTest(extra=extra):self.assertEqual(parse_probe(0,GOOD+extra,HYBRID)['status'],'inconclusive')
     def test_peer_stdout_discarded(self):
-        with patch('quantumwatch.subprocess.run',return_value=subprocess.CompletedProcess([],0,GOOD,'Verification: FAILED')) as p:
-            code,out=run(['s_client']);self.assertEqual(p.call_args.kwargs['stdout'],subprocess.DEVNULL);self.assertEqual(parse_probe(code,out,HYBRID)['status'],'inconclusive')
+        with patch('quantumwatch.bounded_process',return_value=(0,'Verification: FAILED')) as p:
+            code,out=run(['s_client']);self.assertTrue(p.call_args.kwargs['discard_stdout']);self.assertEqual(parse_probe(code,out,HYBRID)['status'],'inconclusive')
     def test_timeout(self):
-        with patch('quantumwatch.subprocess.run',side_effect=subprocess.TimeoutExpired('openssl',12)):
-            code,out=run(['s_client']);self.assertIsNone(code);self.assertEqual(parse_probe(code,out,HYBRID)['status'],'inconclusive')
+        from quantumwatch import bounded_process
+        code,out=bounded_process([sys.executable,'-c','import time;time.sleep(10)'],timeout=.2)
+        self.assertIsNone(code);self.assertEqual(parse_probe(code,out,HYBRID)['status'],'inconclusive')
     def test_no_overwrite(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'existing.json';p.write_text('original')
