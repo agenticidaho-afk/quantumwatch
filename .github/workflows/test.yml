@@ -11,13 +11,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - run: python -m py_compile desktop.py certificates.py quantumwatch.py
       - run: openssl version
       - run: openssl list -tls1_3 -tls-groups | grep X25519MLKEM768
       - run: python -m unittest discover -s tests -v
       - name: Authorized endpoint smoke test
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         run: |
-          python quantumwatch.py agenticidaho.com --authorized --output report.json || test -f report.json
+          python quantumwatch.py agenticidaho.com --authorized --certificates --output report.json || test -f report.json
           cat report.json
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
