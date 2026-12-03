@@ -97,10 +97,13 @@ def assess(host):
     return {'schema_version':1,'target':host,'timestamp_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),'openssl':version.strip(),'scope':'Public TLS endpoint, TCP 443, two single-group handshakes; not a compliance audit.', 'probes':probes,'finding':'hybrid_key_establishment_demonstrated' if probes[1]['status']=='demonstrated' else 'hybrid_key_establishment_not_demonstrated','limitations':['A failed probe does not establish lack of server support.','Certificate signature algorithm, origin TLS, application cryptography and stored data are not assessed.','Results apply only to the endpoint and time tested.'],'next_steps':['Inventory cryptographic dependencies and certificate signature algorithms.','Verify authorized origin connections separately.','Repeat inconclusive tests from a known-good network.']}
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('host');p.add_argument('--authorized',action='store_true',help='Confirm authorization to test this endpoint');p.add_argument('--output',type=Path);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('host');p.add_argument('--authorized',action='store_true',help='Confirm authorization to test this endpoint');p.add_argument('--output',type=Path);p.add_argument('--certificates',action='store_true',help='Inspect server-sent certificates on a separate connection');a=p.parse_args()
     if not a.authorized:p.error('Confirm permission with --authorized.')
     try: report=assess(a.host)
     except (ValueError,RuntimeError) as e:p.exit(2,str(e)+'\n')
+    if a.certificates:
+        from certificates import assess_certificates
+        report['certificate_inventory']=assess_certificates(report['target'])
     data=json.dumps(report,indent=2)+'\n'
     try:
         if a.output:
