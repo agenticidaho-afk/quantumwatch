@@ -12,8 +12,17 @@ export function parseRadar(data,host){
   const r=data?.result;
   if(data?.success!==true||!r||![host,host+":443"].includes(r.host)||typeof r.pq!=="boolean"||typeof r.kexName!=="string"||!r.kexName.trim()||r.kexName.length>80||!Number.isInteger(r.kex)||r.kex<1||r.kex>65535)return null;
   if(r.pq!==(r.kexName.toUpperCase()==="X25519MLKEM768"))return null;
-  const bugs={};
-  for(const k of ["hrrFailure","splitClientHello","unknownKeyshare"]){if(typeof r.bugs?.[k]!=="boolean")return null;bugs[k]=r.bugs[k];}
+  // Radar's changelog documents omission of the bugs section on healthy hosts.
+  // Absence is not an independent verification that every bug test passed.
+  let bugs=null;
+  if(r.bugs!==undefined){
+    if(!r.bugs||typeof r.bugs!=="object"||Array.isArray(r.bugs))return null;
+    bugs={};
+    for(const k of ["hrrFailure","splitClientHello","unknownKeyshare"]){
+      if(r.bugs[k]!==undefined&&typeof r.bugs[k]!=="boolean")return null;
+      bugs[k]=r.bugs[k]??null;
+    }
+  }
   return {status:"observed",source:"Cloudflare Radar",host,pq:r.pq,kex:r.kex,kexName:r.kexName,bugs,observedAt:new Date().toISOString(),scope:"Key exchange only. Certificate authentication, origin TLS and application cryptography not assessed."};
 }
 async function limitedJson(response,max=16384){
