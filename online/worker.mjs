@@ -1,7 +1,7 @@
 // QuantumWatch online: disabled by default; isolated from static website.
 const DAY=86400000, HOUR=3600000, LIMIT=100, PER_IP=3, CONCURRENT=3, INGRESS_LIMIT=500, INGRESS_PER_IP=10;
 const json=(data,status=200,extra={})=>new Response(JSON.stringify(data),{status,headers:{"Content-Type":"application/json","Cache-Control":"no-store","X-Content-Type-Options":"nosniff",...extra}});
-const unavailable=()=>json({status:"unavailable",message:"Live assessment is temporarily unavailable. Use QuantumWatch Desktop."},503,{"Retry-After":"60"});
+const unavailable=(code="unavailable")=>json({status:code,message:"Live assessment is temporarily unavailable. Use QuantumWatch Desktop."},503,{"Retry-After":"60"});
 export function normalizeHost(raw){
   if(typeof raw!=="string"||raw.length>254||raw!==raw.trim())return null;
   const h=raw.toLowerCase().replace(/\.$/,"");
@@ -30,30 +30,35 @@ async function hmac(secret,value){
   return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
 }
 export default {async fetch(req,env){
+  let stage="configuration";
   try{
-    if(env.ENABLED!=="true"||!env.RADAR_TOKEN||!env.TURNSTILE_SECRET||!/^[a-f0-9]{64}$/i.test(env.IP_HASH_SECRET||"")||!env.GATE)return unavailable();
+    if(env.ENABLED!=="true"||!env.RADAR_TOKEN||!env.TURNSTILE_SECRET||!/^[a-f0-9]{64}$/i.test(env.IP_HASH_SECRET||"")||!env.GATE)return unavailable("configuration_unavailable");
     const url=new URL(req.url);
     if(url.pathname!=="/api/quantumwatch/assess"||req.method!=="POST")return json({status:"not_found"},404);
     if(req.headers.get("Origin")!==env.ALLOWED_ORIGIN)return json({status:"forbidden"},403);
     const headers={"Access-Control-Allow-Origin":env.ALLOWED_ORIGIN,"Vary":"Origin"};
     const reply=(data,status=200)=>json(data,status,headers);
     if(!req.headers.get("Content-Type")?.startsWith("application/json"))return reply({status:"invalid_request"},415);
+    stage="request";
     const input=await limitedJson(new Response(req.body),4096);
     const host=normalizeHost(input.host);
     if(!host||input.authorized!==true||typeof input.token!=="string"||input.token.length>2048||!input.token)return reply({status:"invalid_request"},400);
     // Initial controlled pilot: only explicitly authorized domains. Never resolve/fetch arbitrary user URLs.
     if(!env.ALLOWED_HOSTS.split(",").map(x=>x.trim()).includes(host))return reply({status:"pilot_only",message:"Online pilot is limited to approved domains. Use Desktop for your own domain."},403);
     const ip=req.headers.get("CF-Connecting-IP");if(!ip)return reply({status:"unavailable"},503);
+    stage="admission";
     const visitor=await hmac(env.IP_HASH_SECRET,Math.floor(Date.now()/HOUR)+":"+ip);
     const gate=env.GATE.get(env.GATE.idFromName("global-v1"));
     const admission=await gate.fetch("https://gate.internal/admit",{method:"POST",body:JSON.stringify({visitor})});
     if(!admission.ok)return reply({status:admission.status===429?"admission_limit":"unavailable"},admission.status===429?429:503);
+    stage="verification";
     const form=new URLSearchParams({secret:env.TURNSTILE_SECRET,response:input.token,remoteip:ip});
     const verify=await limitedJson(await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify",{method:"POST",body:form,signal:AbortSignal.timeout(4000),redirect:"error"}));
     if(verify.success!==true||verify.hostname!==new URL(env.ALLOWED_ORIGIN).hostname||verify.action!==env.TURNSTILE_ACTION)return reply({status:"challenge_failed"},403);
+    stage="assessment";
     const result=await gate.fetch("https://gate.internal/reserve",{method:"POST",body:JSON.stringify({host,visitor})});
     return new Response(result.body,{status:result.status,headers:{"Content-Type":"application/json","Cache-Control":"no-store","X-Content-Type-Options":"nosniff",...headers}});
-  }catch{return unavailable();}
+  }catch{return unavailable(stage+"_unavailable");}
 }};
 export class AssessmentGate{
   constructor(ctx,env){
@@ -104,13 +109,15 @@ export class AssessmentGate{
     try{
       const url=new URL("https://api.cloudflare.com/client/v4/radar/post_quantum/tls/support");
       url.searchParams.set("host",host);
-      const data=await limitedJson(await fetch(url,{headers:{Authorization:"Bearer "+this.env.RADAR_TOKEN},signal:AbortSignal.timeout(8000),redirect:"error"}));
-      const result=parseRadar(data,host);if(!result)throw Error("invalid upstream evidence");
+      const upstream=await fetch(url,{headers:{Authorization:"Bearer "+this.env.RADAR_TOKEN},signal:AbortSignal.timeout(8000),redirect:"error"});
+      if(!upstream.ok){this.sql.exec("INSERT OR REPLACE INTO limits VALUES ('breaker',1,?)",Date.now()+60000);await upstream.body?.cancel();return unavailable(upstream.status===401||upstream.status===403?"provider_auth_unavailable":upstream.status===429?"provider_capacity_unavailable":"provider_http_unavailable");}
+      const data=await limitedJson(upstream);
+      const result=parseRadar(data,host);if(!result){this.sql.exec("INSERT OR REPLACE INTO limits VALUES ('breaker',1,?)",Date.now()+60000);return unavailable("provider_evidence_unavailable");}
       this.sql.exec("INSERT OR REPLACE INTO cache VALUES (?,?,?)",host,JSON.stringify(result),Date.now()+DAY);
       return json({...result,cached:false});
     }catch{
       this.sql.exec("INSERT OR REPLACE INTO limits VALUES ('breaker',1,?)",Date.now()+60000);
-      return unavailable();
+      return unavailable("provider_transport_unavailable");
     }finally{this.sql.exec("DELETE FROM leases WHERE id=?",id);}
   }
 }
