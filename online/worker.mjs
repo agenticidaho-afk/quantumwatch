@@ -31,9 +31,9 @@ async function hmac(secret,value){
 }
 export default {async fetch(req,env){
   try{
-    if(env.ENABLED!=="true"||!env.RADAR_TOKEN||!env.TURNSTILE_SECRET||!env.IP_HASH_SECRET||!env.GATE)return unavailable();
+    if(env.ENABLED!=="true"||!env.RADAR_TOKEN||!env.TURNSTILE_SECRET||!/^[a-f0-9]{64}$/i.test(env.IP_HASH_SECRET||"")||!env.GATE)return unavailable();
     const url=new URL(req.url);
-    if(url.pathname!=="/assess"||req.method!=="POST")return json({status:"not_found"},404);
+    if(url.pathname!=="/api/quantumwatch/assess"||req.method!=="POST")return json({status:"not_found"},404);
     if(req.headers.get("Origin")!==env.ALLOWED_ORIGIN)return json({status:"forbidden"},403);
     const headers={"Access-Control-Allow-Origin":env.ALLOWED_ORIGIN,"Vary":"Origin"};
     const reply=(data,status=200)=>json(data,status,headers);
