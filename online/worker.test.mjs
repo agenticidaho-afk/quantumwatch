@@ -10,9 +10,11 @@ test("Radar evidence validates source and exact host",()=>{
  assert.equal(parseRadar(good,"agenticidaho.com").pq,true);
  assert.equal(parseRadar(good,"other.com"),null);
  assert.equal(parseRadar({...good,success:false},"agenticidaho.com"),null);
- for(const patch of [{pq:"true"},{pq:false},{kex:0},{bugs:{}},{kexName:""}])assert.equal(parseRadar({...good,result:{...good.result,...patch}},"agenticidaho.com"),null);
+ for(const patch of [{pq:"true"},{pq:false},{kex:0},{bugs:{hrrFailure:"false"}},{kexName:""}])assert.equal(parseRadar({...good,result:{...good.result,...patch}},"agenticidaho.com"),null);
 });
 test("default off and missing credentials fail closed",async()=>{
  assert.equal((await worker.fetch(new Request("https://example.com/assess"),{})).status,503);
  assert.equal((await worker.fetch(new Request("https://example.com/assess"),{ENABLED:"true"})).status,503);
 });
+
+test("Radar optional bug evidence remains unknown when omitted",()=>{const {bugs,...result}=good.result;assert.equal(parseRadar({success:true,result},"agenticidaho.com").bugs,null);assert.deepEqual(parseRadar({success:true,result:{...result,bugs:{splitClientHello:true}}},"agenticidaho.com").bugs,{hrrFailure:null,splitClientHello:true,unknownKeyshare:null});assert.equal(parseRadar({success:true,result:{...result,bugs:null}},"agenticidaho.com"),null);});
