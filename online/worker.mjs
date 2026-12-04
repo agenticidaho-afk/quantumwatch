@@ -61,9 +61,32 @@ export default {async fetch(req,env){
     const admission=await gate.fetch("https://gate.internal/admit",{method:"POST",body:JSON.stringify({visitor})});
     if(!admission.ok)return reply({status:admission.status===429?"admission_limit":"unavailable"},admission.status===429?429:503);
     stage="verification";
-    const form=new URLSearchParams({secret:env.TURNSTILE_SECRET,response:input.token,remoteip:ip});
-    const verify=await limitedJson(await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify",{method:"POST",body:form,signal:AbortSignal.timeout(4000),redirect:"error"}));
-    if(verify.success!==true||verify.hostname!==new URL(env.ALLOWED_ORIGIN).hostname||verify.action!==env.TURNSTILE_ACTION)return reply({status:"challenge_failed"},403);
+    // Explicit JSON encoding follows Siteverify's documented request contract.
+    // Never follow redirects carrying credentials; no retries.
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),8000);
+    let verify;
+    try{
+      let response;
+      try{
+        response=await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify",{
+          method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json"},
+          body:JSON.stringify({secret:env.TURNSTILE_SECRET,response:input.token,remoteip:ip}),
+          signal:controller.signal,redirect:"manual"
+        });
+      }catch{return unavailable(controller.signal.aborted?"verification_timeout":"verification_transport_unavailable");}
+      if(!response.ok){await response.body?.cancel().catch(()=>{});return unavailable("verification_http_unavailable");}
+      try{verify=await limitedJson(response);}catch{return unavailable(controller.signal.aborted?"verification_timeout":"verification_response_unavailable");}
+    }finally{clearTimeout(timer);}
+    if(!verify||typeof verify.success!=="boolean")return unavailable("verification_response_unavailable");
+    if(!verify.success){
+      const codes=Array.isArray(verify["error-codes"])?verify["error-codes"]:[];
+      if(codes.includes("invalid-input-secret")||codes.includes("missing-input-secret"))return unavailable("verification_secret_unavailable");
+      if(codes.includes("internal-error"))return unavailable("verification_provider_unavailable");
+      if(codes.includes("bad-request"))return unavailable("verification_request_unavailable");
+      return reply({status:"challenge_failed"},403);
+    }
+    if(verify.hostname!==new URL(env.ALLOWED_ORIGIN).hostname||verify.action!==env.TURNSTILE_ACTION)return reply({status:"challenge_failed"},403);
     stage="assessment";
     const result=await gate.fetch("https://gate.internal/reserve",{method:"POST",body:JSON.stringify({host,visitor})});
     return new Response(result.body,{status:result.status,headers:{"Content-Type":"application/json","Cache-Control":"no-store","X-Content-Type-Options":"nosniff",...headers}});
