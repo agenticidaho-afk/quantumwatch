@@ -3,9 +3,10 @@ main = "worker.mjs"
 compatibility_date = "2026-12-01"
 workers_dev = false
 preview_urls = false
+routes = [{ pattern = "agenticidaho.com/api/quantumwatch/assess", zone_name = "agenticidaho.com" }]
 
 [vars]
-ENABLED = "false"
+ENABLED = "true"
 ALLOWED_ORIGIN = "https://agenticidaho.com"
 ALLOWED_HOSTS = "agenticidaho.com"
 TURNSTILE_ACTION = "quantumwatch"
